@@ -181,3 +181,28 @@ func TestEmbeddedUIIsServed(t *testing.T) {
 		t.Fatal("UI index.html looks wrong")
 	}
 }
+
+// After clearing every binding the status endpoint must still describe the
+// configured (stopped) bindings rather than reporting all bridges unbound.
+func TestStatusShowsBindingsWhenPlanIsNil(t *testing.T) {
+	conf := &lancfg.Config{
+		Nodes: []lancfg.Node{{Name: "hk1", Link: "ss://a"}},
+		Binds: []lancfg.Bind{{Interface: "definitely-not-a-real-iface0", Node: "hk1"}},
+	}
+	view := (&Server{}).buildStatus(conf, nil)
+	if view.BindCount != 0 {
+		t.Fatalf("bind_count = %d, want 0 (no running plan)", view.BindCount)
+	}
+	var found bool
+	for _, it := range view.Interfaces {
+		if it.Interface == "definitely-not-a-real-iface0" {
+			found = true
+			if !it.Bound || it.Node != "hk1" {
+				t.Fatalf("iface view = %+v, want bound to hk1", it)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("configured binding missing from status while datapath is stopped")
+	}
+}

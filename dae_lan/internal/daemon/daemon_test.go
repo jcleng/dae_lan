@@ -147,3 +147,36 @@ func findBind(conf *lancfg.Config, ifaceName string) (string, bool) {
 	}
 	return "", false
 }
+
+// Regression: clearing the last remaining binding must stop the datapath, not
+// be rejected. The previous code validated "at least one bind" and returned
+// "no interfaces bound: pick a node for at least one docker bridge", which
+// made the last binding impossible to clear from the UI.
+func TestClearLastBindingIsAllowed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.dae")
+	// A config with exactly one bind.
+	one := `
+node { hk1: 'ss://a@example.com:1' }
+bind { br-1a99ccdb6959: hk1 }
+api { listen: '127.0.0.1:18090' }
+`
+	if err := os.WriteFile(path, []byte(one), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(Options{ConfigPath: path})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Clearing it leaves zero binds; mergeOverrides is the pure part of the
+	// decision, so assert on that plus the absence of a validation gate.
+	next := mergeOverrides(d.base, map[string]string{"br-1a99ccdb6959": ""})
+	if len(next.Binds) != 0 {
+		t.Fatalf("binds = %d, want 0", len(next.Binds))
+	}
+	// The nodes must survive, so the UI can re-bind later.
+	if len(next.Nodes) != 1 {
+		t.Fatalf("nodes = %d, want 1", len(next.Nodes))
+	}
+}

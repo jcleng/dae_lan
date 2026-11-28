@@ -173,6 +173,23 @@ func (s *Server) buildStatus(conf *lancfg.Config, plan *engine.Plan) statusView 
 			})
 		}
 	}
+	// When no datapath is running (every binding cleared), the plan is nil but
+	// the operator's choices still exist in the effective config. Show them as
+	// bound-but-stopped instead of silently reporting every bridge unbound,
+	// otherwise the UI would misrepresent what is configured.
+	if plan == nil && conf != nil {
+		for _, b := range conf.Binds {
+			subnets, _ := iface.ResolveSubnets([]string{b.Interface})
+			view.Interfaces = append(view.Interfaces, ifaceView{
+				Interface: b.Interface,
+				Node:      b.Node,
+				Subnets:   subnets[b.Interface],
+				Exists:    iface.Exists(b.Interface),
+				Bound:     true,
+			})
+		}
+	}
+
 	// Include bridges that exist but are not bound, so the UI can offer them.
 	if conf != nil {
 		bound := make(map[string]bool)

@@ -139,9 +139,25 @@ func (d *Daemon) ApplyOverrides(ctx context.Context, overrides map[string]string
 	}
 
 	next := mergeOverrides(d.base, cleaned)
-	if err := validateEffective(next); err != nil {
-		return err
+
+	// Clearing the last binding is a legitimate request: it means "stop
+	// proxying anything". Tearing the datapath down and persisting the choice
+	// is what the operator asked for, so it must not be rejected.
+	if len(next.Binds) == 0 {
+		if err := persistOverrides(d.overridesPath, cleaned); err != nil {
+			return err
+		}
+		if err := d.runtime.Stop(); err != nil {
+			return err
+		}
+		d.mu.Lock()
+		d.overrides = cleaned
+		d.effective = next
+		d.mu.Unlock()
+		d.log.Infoln("no interfaces bound; datapath stopped")
+		return nil
 	}
+
 	plan, err := engine.BuildPlan(next)
 	if err != nil {
 		return err
@@ -176,8 +192,16 @@ func (d *Daemon) Reload(ctx context.Context) error {
 	d.mu.Unlock()
 
 	next := mergeOverrides(base, overrides)
-	if err := validateEffective(next); err != nil {
-		return err
+	if len(next.Binds) == 0 {
+		if err := d.runtime.Stop(); err != nil {
+			return err
+		}
+		d.mu.Lock()
+		d.base = base
+		d.effective = next
+		d.mu.Unlock()
+		d.log.Infoln("no interfaces bound; datapath stopped")
+		return nil
 	}
 	plan, err := engine.BuildPlan(next)
 	if err != nil {
@@ -225,13 +249,6 @@ func (d *Daemon) Watch(ctx context.Context, interval time.Duration) {
 			d.log.Infoln("configuration reloaded")
 		}
 	}
-}
-
-func validateEffective(conf *lancfg.Config) error {
-	if len(conf.Binds) == 0 {
-		return fmt.Errorf("no interfaces bound: pick a node for at least one docker bridge")
-	}
-	return nil
 }
 
 // mergeOverrides applies UI choices on top of the file config. A bind in the
