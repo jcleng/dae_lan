@@ -42,9 +42,11 @@ bind {
 		t.Fatalf("BuildDaeConfig: %v", err)
 	}
 
-	// Both nodes are declared to dae.
-	if len(daeConf.Node) != 2 {
-		t.Fatalf("nodes = %d, want 2", len(daeConf.Node))
+	// Both nodes reach the datapath through tagToNodeList, not config.Node:
+	// dae builds its dialer set only from that map.
+	tagMap := TagToNodeList(conf.Nodes)
+	if len(tagMap) != 2 {
+		t.Fatalf("tagToNodeList entries = %d, want 2", len(tagMap))
 	}
 	// One group per used node.
 	if len(daeConf.Group) != 2 {
@@ -370,5 +372,76 @@ bind { br-1a99ccdb6959: hk1 }
 		if u.Scheme == "" || u.Host == "" {
 			t.Fatalf("upstream %q parsed to scheme=%q host=%q", s, u.Scheme, u.Host)
 		}
+	}
+}
+
+// Regression: dae builds its dialer set ONLY from the tagToNodeList map given
+// to the control-plane constructor. Putting nodes in config.Node leaves the
+// set empty, and every connection then fails with
+// "no dialer in this group" -- while groups, routing and the datapath all
+// report success, so the symptom looks like a network problem.
+func TestNodesAreSuppliedThroughTagToNodeList(t *testing.T) {
+	conf := mustConfig(t, `
+node {
+    hk1: 'socks5://127.0.0.1:20170'
+    us1: 'vmess://abc'
+}
+bind {
+    br-1a99ccdb6959: hk1
+    br-6409eb79133b: us1
+}
+`)
+	tagMap := TagToNodeList(conf.Nodes)
+	if len(tagMap) != 2 {
+		t.Fatalf("tagToNodeList = %v, want 2 providers", tagMap)
+	}
+	for _, node := range conf.Nodes {
+		tag := TagForNode(node.Name)
+		links, ok := tagMap[tag]
+		if !ok {
+			t.Fatalf("node %q missing from tagToNodeList under tag %q", node.Name, tag)
+		}
+		if len(links) != 1 || links[0] != node.Link {
+			t.Fatalf("tag %q = %v, want exactly the node link", tag, links)
+		}
+	}
+	// Every tag must be unique so a group can select exactly one node.
+	seen := map[string]bool{}
+	for tag := range tagMap {
+		if seen[tag] {
+			t.Fatalf("duplicate tag %q", tag)
+		}
+		seen[tag] = true
+	}
+	// The display tag must equal the provider tag, which is what subtag()
+	// matches inside dae.
+	display := DisplayTags(conf.Nodes)
+	for tag := range tagMap {
+		if got := display[tag]; got != tag {
+			t.Fatalf("display tag for %q = %q", tag, got)
+		}
+	}
+}
+
+// A group must select its node by subtag, not by dialer name: dae names a
+// dialer after the link's #fragment or host, which dae_lan does not control.
+func TestGroupsSelectBySubtag(t *testing.T) {
+	conf := mustConfig(t, `
+node { hk1: 'socks5://127.0.0.1:20170' }
+bind { br-1a99ccdb6959: hk1 }
+`)
+	plan := &Plan{Binds: []ResolvedBind{
+		{Interface: "br-1a99ccdb6959", Node: "hk1", Group: NodeGroupName("hk1"), Subnets: []string{"172.20.0.0/16"}},
+	}}
+	daeConf, err := BuildDaeConfig(conf, plan)
+	if err != nil {
+		t.Fatalf("BuildDaeConfig: %v", err)
+	}
+	if len(daeConf.Group) != 1 {
+		t.Fatalf("groups = %d", len(daeConf.Group))
+	}
+	f := daeConf.Group[0].Filter[0][0]
+	if f.Name != "subtag" {
+		t.Fatalf("filter = %q, want subtag", f.Name)
 	}
 }

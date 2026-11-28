@@ -83,7 +83,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return d.runtime.Start(ctx, daeConf, plan)
+	return d.runtime.Start(ctx, daeConf, plan, conf.Nodes)
 }
 
 // Stop tears the datapath down.
@@ -153,7 +153,7 @@ func (d *Daemon) ApplyOverrides(ctx context.Context, overrides map[string]string
 	if err := persistOverrides(d.overridesPath, cleaned); err != nil {
 		return err
 	}
-	if err := d.runtime.Reload(ctx, daeConf, plan); err != nil {
+	if err := d.runtime.Reload(ctx, daeConf, plan, next.Nodes); err != nil {
 		return err
 	}
 
@@ -187,7 +187,7 @@ func (d *Daemon) Reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := d.runtime.Reload(ctx, daeConf, plan); err != nil {
+	if err := d.runtime.Reload(ctx, daeConf, plan, next.Nodes); err != nil {
 		return err
 	}
 	d.mu.Lock()

@@ -22,6 +22,7 @@ import (
 
 	"github.com/daeuniverse/dae/dae_lan/internal/daemon"
 	"github.com/daeuniverse/dae/dae_lan/internal/web"
+	"github.com/daeuniverse/dae/pkg/logger"
 	"github.com/sirupsen/logrus"
 )
 
@@ -72,6 +73,12 @@ func run() error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	// Apply the configured log level. dae sets this in its CLI layer, not in
+	// control.NewControlPlane, so passing Global.LogLevel alone does nothing.
+	if conf := d.EffectiveConfig(); conf != nil {
+		logger.SetLogger(log, conf.Global.LogLevel, false, nil)
+	}
 
 	if err := d.Start(ctx); err != nil {
 		return err

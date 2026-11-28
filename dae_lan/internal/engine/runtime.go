@@ -12,6 +12,7 @@ import (
 	"github.com/daeuniverse/dae/common/assets"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/control"
+	lancfg "github.com/daeuniverse/dae/dae_lan/internal/config"
 	"github.com/sirupsen/logrus"
 )
 
@@ -53,7 +54,7 @@ func (r *Runtime) Plan() *Plan {
 }
 
 // Start builds and serves a new control plane generation for cfg+plan.
-func (r *Runtime) Start(ctx context.Context, cfg *config.Config, plan *Plan) error {
+func (r *Runtime) Start(ctx context.Context, cfg *config.Config, plan *Plan, nodes []lancfg.Node) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -76,33 +77,63 @@ func (r *Runtime) Start(ctx context.Context, cfg *config.Config, plan *Plan) err
 		r.log,
 		nil,           // fresh datapath state
 		nil,           // no inherited DNS cache
-		nil,           // nodes come from the config's node section
+		TagToNodeList(nodes),
 		cfg.Group,
 		&cfg.Routing,
 		&cfg.Global,
 		&cfg.Dns,
 		r.opts.ExternalGeoDataDirs,
-		control.ControlPlaneBuildOptions{},
+		control.ControlPlaneBuildOptions{
+			NodeDisplayTags: DisplayTags(nodes),
+		},
 	)
 	if err != nil {
 		return fmt.Errorf("build control plane: %w", err)
 	}
 
-	listener, err := plane.Listen(cfg.Global.TproxyPort)
-	if err != nil {
+	// The control-plane listener must be created INSIDE the dae network
+	// namespace. dae's eBPF program redirects hijacked packets into dae0, and
+	// the userspace accept backlog lives on dae0peer (in daens). A listener
+	// opened from the host netns binds a different stack, so redirected
+	// connections arrive with nobody accepting them and clients hang until
+	// timeout. dae's own CLI does this via listenControlPlaneInDaeNetns.
+	var listener *control.Listener
+	if err := control.GetDaeNetns().WithRequired("listen control plane", func() error {
+		l, listenErr := plane.Listen(cfg.Global.TproxyPort)
+		if listenErr != nil {
+			return listenErr
+		}
+		// Validate while still inside daens, the namespace the sockets were
+		// created in. Checking after WithRequired returns compares against the
+		// host netns and always fails.
+		if validateErr := l.ValidateCurrentNetns(); validateErr != nil {
+			_ = l.Close()
+			return validateErr
+		}
+		listener = l
+		return nil
+	}); err != nil {
 		_ = plane.Close()
-		return fmt.Errorf("listen tproxy port %d: %w", cfg.Global.TproxyPort, err)
+		return fmt.Errorf("listen tproxy port %d in dae netns: %w", cfg.Global.TproxyPort, err)
 	}
-	if err := listener.ValidateCurrentNetns(); err != nil {
-		_ = listener.Close()
+	if listener == nil {
 		_ = plane.Close()
-		return fmt.Errorf("validate listener netns: %w", err)
+		return fmt.Errorf("listen tproxy port %d in dae netns: listener is nil", cfg.Global.TproxyPort)
 	}
-
 	readyChan := make(chan bool, 1)
 	serveCtx, cancel := context.WithCancel(context.Background())
+	_ = serveCtx
 	go func() {
-		if err := plane.Serve(readyChan, listener); err != nil {
+		// Serve MUST run inside the dae network namespace. The eBPF program
+		// redirects hijacked packets into dae0, whose peer (dae0peer) lives in
+		// daens; the userspace relay accepts those connections from there.
+		// Serving from the host netns instead leaves the packets in dae0 with
+		// nobody reading them, which is a silent blackhole: connections hang
+		// until the client times out.
+		err := control.GetDaeNetns().WithRequired("serve in dae netns", func() error {
+			return plane.Serve(readyChan, listener)
+		})
+		if err != nil {
 			r.log.Errorf("control plane serve exited: %v", err)
 		}
 	}()
@@ -137,9 +168,9 @@ func (r *Runtime) Start(ctx context.Context, cfg *config.Config, plan *Plan) err
 // of the generation; dae_lan's config changes are rare (node switch), and a
 // short gap is safer than dae's staged handoff, which is tuned for the dae
 // daemon's listener continuity instead of a small binding change.
-func (r *Runtime) Reload(ctx context.Context, cfg *config.Config, plan *Plan) error {
+func (r *Runtime) Reload(ctx context.Context, cfg *config.Config, plan *Plan, nodes []lancfg.Node) error {
 	r.log.Infoln("reloading datapath")
-	return r.Start(ctx, cfg, plan)
+	return r.Start(ctx, cfg, plan, nodes)
 }
 
 // Stop tears down the datapath.

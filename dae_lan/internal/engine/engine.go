@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	"gopkg.in/yaml.v3"
@@ -146,7 +147,33 @@ func (p *Plan) ReferencedNodes() map[string]bool {
 
 // TagForNode is the subscription tag a node is registered under. dae_lan uses
 // one node per tag so a group filter can select it exactly.
-func TagForNode(node string) string { return NodeGroupName(node) }
+func TagForNode(node string) string { return NodeGroupName(node) + "_tag" }
+
+
+// TagToNodeList groups nodes by their dae_lan tag. dae builds its dialer set
+// exclusively from this map, and a group's subtag() filter matches the tag the
+// node is registered under, so the mapping is what makes
+// "interface -> one specific node" exact.
+func TagToNodeList(nodes []lancfg.Node) map[string][]string {
+	out := make(map[string][]string, len(nodes))
+	for _, node := range nodes {
+		tag := TagForNode(node.Name)
+		out[tag] = append(out[tag], node.Link)
+	}
+	return out
+}
+
+// DisplayTags maps each provider identity to the tag subtag() sees. Without it
+// the provider tag is used directly, which is already exact; keeping the two
+// equal avoids relying on an undocumented default.
+func DisplayTags(nodes []lancfg.Node) map[string]string {
+	out := make(map[string]string, len(nodes))
+	for _, node := range nodes {
+		tag := TagForNode(node.Name)
+		out[tag] = tag
+	}
+	return out
+}
 
 // BuildDaeConfig produces the dae configuration for this plan. Only nodes
 // referenced by a bind become groups, so an unused node is never dialed.
@@ -168,9 +195,9 @@ func BuildDaeConfig(conf *lancfg.Config, plan *Plan) (*config.Config, error) {
 	daeConf := &config.Config{}
 	daeConf.Global = buildDaeGlobal(conf, defaults.Global, plan)
 
-	for _, node := range conf.Nodes {
-		daeConf.Node = append(daeConf.Node, config.KeyableString(node.Link))
-	}
+	// Nodes reach the datapath through ControlPlaneBuildOptions' tagToNodeList
+	// (see TagToNodeList), not through config.Node: the dialer set is built
+	// only from tagToNodeList, so a config.Node entry would be inert.
 
 	used := plan.ReferencedNodes()
 	var usedNodes []lancfg.Node
@@ -238,6 +265,25 @@ routing {
 	return conf, nil
 }
 
+
+// resolveWanInterfaces expands the "auto" placeholder into the interfaces that
+// carry a default route, mirroring dae's own preprocessing.
+func resolveWanInterfaces(ifnames []string) ([]string, error) {
+	out := make([]string, 0, len(ifnames))
+	for _, name := range ifnames {
+		if name != "auto" {
+			out = append(out, name)
+			continue
+		}
+		defaults, err := common.GetDefaultIfnames()
+		if err != nil {
+			return nil, fmt.Errorf("resolve wan_interface \"auto\": %w", err)
+		}
+		out = append(out, defaults...)
+	}
+	return common.Deduplicate(out), nil
+}
+
 func buildDaeGlobal(conf *lancfg.Config, defaults config.Global, plan *Plan) config.Global {
 	// Start from dae's own defaults so unset options stay valid.
 	g := defaults
@@ -247,6 +293,17 @@ func buildDaeGlobal(conf *lancfg.Config, defaults config.Global, plan *Plan) con
 	g.LanInterface = plan.LANInterfaces()
 	if conf.Global.WanInterface != "" {
 		g.WanInterface = []string{conf.Global.WanInterface}
+	}
+	// "auto" is expanded by dae's CLI layer (cmd.preprocessWanInterfaceAuto),
+	// not by control.NewControlPlane. dae_lan calls the constructor directly,
+	// so it must resolve the literal itself. Leaving "auto" unresolved binds
+	// the WAN hook to a non-existent interface, and because bindWan lazy-binds
+	// unknown names instead of failing, startup appears to succeed while no
+	// datapath hooks are actually attached.
+	if wans, err := resolveWanInterfaces(g.WanInterface); err == nil {
+		g.WanInterface = wans
+	} else {
+		g.WanInterface = nil
 	}
 	g.AutoConfigKernelParameter = conf.Global.AutoConfigKernelParameter
 	if conf.Global.SniffingTimeout != "" {
@@ -276,7 +333,7 @@ func buildNodeGroups(nodes []lancfg.Node) ([]config.Group, error) {
 	for _, node := range nodes {
 		// keyword matches the node's own display name, pinning the group to it.
 		fmt.Fprintf(&b, "    %s {\n", NodeGroupName(node.Name))
-		fmt.Fprintf(&b, "        filter: name(keyword: %q)\n", node.Name)
+		fmt.Fprintf(&b, "        filter: subtag(regex: ^%s$)\n", regexp.QuoteMeta(TagForNode(node.Name)))
 		b.WriteString("        policy: min\n")
 		b.WriteString("    }\n")
 	}
