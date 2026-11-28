@@ -14,6 +14,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/daeuniverse/dae/pkg/config_parser"
@@ -63,11 +64,45 @@ type API struct {
 }
 
 // Config is the whole dae_lan configuration.
+// DNSSplit routes the named domains through a proxy node group instead of the
+// local upstream. It is how a China-hosted dae_lan gets clean answers for
+// domains that are polluted locally (Google Play sign-in is the usual reason).
+type DNSSplit struct {
+	// Domains are matched as suffixes (google.com covers *.google.com).
+	Domains []string
+	// Node is the node whose group resolves them; empty means "any bound node".
+	Node string
+}
+
+// DNS configures dae's resolver.
+//
+// Defaults matter: an upstream that is only reachable on the host loopback
+// (dnsmasq/v2raya on 127.0.0.1:53) does NOT exist inside daens, where dae
+// resolves, so every query would fail with "use of closed network connection"
+// and clients would get SERVFAIL. The default therefore uses public resolvers
+// that are reachable over the routed network.
+type DNS struct {
+	// Upstream is an ordered list of "tag=url" resolvers. The first is the
+	// primary, the rest are fallbacks dae picks by latency.
+	Upstream []DNSUpstream
+	// Fallback is the upstream tag used for anything not matched by Split.
+	Fallback string
+	// Splits route domains through a proxy group.
+	Splits []DNSSplit
+}
+
+// DNSUpstream is one resolver: Tag names it, URL is scheme://host:port.
+type DNSUpstream struct {
+	Tag string
+	URL string
+}
+
 type Config struct {
 	Nodes  []Node
 	Binds  []Bind
 	Global Global
 	API    API
+	DNS    DNS
 }
 
 // NodeByName returns the node with the given name.
@@ -112,6 +147,32 @@ func FromSections(sections []*config_parser.Section) (*Config, error) {
 			AutoConfigKernelParameter: true,
 		},
 		API: API{Listen: DefaultAPIListen},
+		DNS: DNS{
+			// Public resolvers that are reachable from daens. A loopback
+			// resolver is deliberately NOT a default: it does not exist in
+			// that namespace.
+			Upstream: []DNSUpstream{
+				{Tag: "alidns", URL: "tcp+udp://223.5.5.5:53"},
+				{Tag: "googledns", URL: "tcp+udp://8.8.8.8:53"},
+			},
+			Fallback: "alidns",
+			// A China-hosted resolver returns polluted answers for these, which
+			// breaks Google Play sign-in (the usual reason to run dae_lan for a
+			// Waydroid or Android container). Resolving them through the node
+			// gives clean results out of the box; override or clear the proxy
+			// block to change it.
+			Splits: []DNSSplit{{
+				Domains: []string{
+					"google.com",
+					"googleapis.com",
+					"gstatic.com",
+					"googleusercontent.com",
+					"googlevideo.com",
+					"android.com",
+					"google.cn",
+				},
+			}},
+		},
 	}
 
 	seen := make(map[string]bool, len(sections))
@@ -140,6 +201,10 @@ func FromSections(sections []*config_parser.Section) (*Config, error) {
 			}
 		case "api":
 			if err := parseAPI(section, &conf.API); err != nil {
+				return nil, err
+			}
+		case "dns":
+			if err := parseDNS(section, &conf.DNS); err != nil {
 				return nil, err
 			}
 		default:
@@ -301,6 +366,9 @@ func (c *Config) validate() error {
 	for _, n := range c.Nodes {
 		names[n.Name] = true
 	}
+	if err := c.DNS.validate(); err != nil {
+		return err
+	}
 	for _, b := range c.Binds {
 		if !names[b.Node] {
 			available := make([]string, 0, len(c.Nodes))
@@ -311,6 +379,138 @@ func (c *Config) validate() error {
 		}
 	}
 	return nil
+}
+
+
+// parseDNS reads the dns section:
+//
+//	dns {
+//	    upstream {
+//	        alidns: 'tcp+udp://223.5.5.5:53'
+//	        googledns: 'tcp+udp://8.8.8.8:53'
+//	    }
+//	    fallback: alidns
+//	    # Resolve these suffixes through a proxy node instead of the local
+//	    # resolver, which is what makes polluted domains (Google Play) work.
+//	    proxy {
+//	        google.com
+//	        googleapis.com
+//	        gstatic.com
+//	    }
+//	}
+func parseDNS(section *config_parser.Section, d *DNS) error {
+	if len(section.Items) == 0 {
+		return nil
+	}
+	proxyReplaced := false
+	for _, item := range section.Items {
+		switch v := item.Value.(type) {
+		case *config_parser.Section:
+			switch v.Name {
+			case "upstream":
+				ups, err := parseDNSUpstream(v)
+				if err != nil {
+					return err
+				}
+				d.Upstream = ups
+			case "proxy":
+				// The first user-provided proxy block replaces the defaults
+				// (which exist so Google works out of the box); a user who
+				// writes the block means to decide this themselves.
+				if !proxyReplaced {
+					d.Splits = nil
+					proxyReplaced = true
+				}
+				var domains []string
+				for _, si := range v.Items {
+					p, ok := si.Value.(*config_parser.Param)
+					if !ok {
+						return fmt.Errorf("dns.proxy: unexpected item")
+					}
+					name := strings.TrimSpace(p.Key)
+					if name == "" {
+						name = strings.TrimSpace(p.Val)
+					}
+					if name == "" {
+						continue
+					}
+					domains = append(domains, name)
+				}
+				d.Splits = append(d.Splits, DNSSplit{Domains: domains})
+			default:
+				return fmt.Errorf("dns.%s: unsupported sub-section (supported: upstream, proxy)", v.Name)
+			}
+		case *config_parser.Param:
+			switch v.Key {
+			case "fallback":
+				tag := strings.TrimSpace(v.Val)
+				if tag == "" {
+					return fmt.Errorf("dns.fallback: empty value")
+				}
+				d.Fallback = tag
+			default:
+				return fmt.Errorf("dns.%s: unsupported option (supported: fallback, sections upstream/proxy)", v.Key)
+			}
+		default:
+			return fmt.Errorf("dns: unexpected item")
+		}
+	}
+	return nil
+}
+
+func parseDNSUpstream(section *config_parser.Section) ([]DNSUpstream, error) {
+	var out []DNSUpstream
+	seen := map[string]bool{}
+	for _, item := range section.Items {
+		p, ok := item.Value.(*config_parser.Param)
+		if !ok {
+			return nil, fmt.Errorf("dns.upstream: unexpected item")
+		}
+		tag := strings.TrimSpace(p.Key)
+		url := strings.TrimSpace(p.Val)
+		if tag == "" {
+			return nil, fmt.Errorf("dns.upstream: entry %q needs a tag, e.g. alidns: '%s'", url, url)
+		}
+		if url == "" {
+			return nil, fmt.Errorf("dns.upstream.%s: empty url", tag)
+		}
+		if !strings.Contains(url, "://") {
+			return nil, fmt.Errorf("dns.upstream.%s: %q must be scheme://host:port", tag, url)
+		}
+		if seen[tag] {
+			return nil, fmt.Errorf("dns.upstream: duplicated tag %q", tag)
+		}
+		seen[tag] = true
+		out = append(out, DNSUpstream{Tag: tag, URL: url})
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("dns.upstream: at least one resolver required")
+	}
+	return out, nil
+}
+
+// validate checks the dns block against itself.
+func (d *DNS) validate() error {
+	tags := make(map[string]bool, len(d.Upstream))
+	for _, u := range d.Upstream {
+		tags[u.Tag] = true
+	}
+	if d.Fallback == "" {
+		return fmt.Errorf("dns.fallback: required when a dns section is present")
+	}
+	if !tags[d.Fallback] {
+		return fmt.Errorf("dns.fallback: %q is not one of the declared upstreams (%s)", d.Fallback, joinKeys(tags))
+	}
+	return nil
+}
+
+func joinKeys(m map[string]bool) string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return strings.Join(out, ", ")
 }
 
 func parsePort(s string) (int, error) {

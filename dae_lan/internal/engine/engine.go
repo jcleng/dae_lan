@@ -225,17 +225,41 @@ func BuildDaeConfig(conf *lancfg.Config, plan *Plan) (*config.Config, error) {
 	}
 	daeConf.Routing = *routing
 
-	// 4. DNS: keep dae's defaults (cache size, optimistic cache) and only
-	//    supply the upstream dae_lan needs for bootstrap lookups.
+	// 4. DNS, driven by the user's dns section (see lancfg.DNS).
+	//
+	// Two hazards are encoded here:
+	//
+	//   - The upstream must be reachable from daens, not from the host. A
+	//     resolver on the host loopback (dnsmasq/v2raya on 127.0.0.1:53) does
+	//     not exist in that namespace, so every query fails with "use of
+	//     closed network connection" and clients get SERVFAIL.
+	//   - request.fallback must not be "asis". asis re-queries whatever server
+	//     the client addressed -- for a LAN client that is the host's own stub
+	//     resolver, unreachable from daens and unproxied, so answers come back
+	//     polluted.
 	daeConf.Dns = defaults.Dns
-	// dae parses upstreams as "<tag>:<scheme://host:port>" by splitting on the
-	// first colon, so a bare link is rejected ("has no tag") and any space or
-	// quote after the tag becomes part of the URL and breaks url.Parse.
-	daeConf.Dns.Upstream = []config.KeyableString{"google:tcp+udp://8.8.8.8:53"}
-	daeConf.Dns.Routing = config.DnsRouting{
-		Request:  config.DnsRequestRouting{Fallback: "asis"},
-		Response: config.DnsResponseRouting{Fallback: "accept"},
+
+	ups := conf.DNS.Upstream
+	if len(ups) == 0 {
+		ups = defaultDNSUpstreams()
 	}
+	daeConf.Dns.Upstream = daeConf.Dns.Upstream[:0]
+	for _, u := range ups {
+		daeConf.Dns.Upstream = append(daeConf.Dns.Upstream, config.KeyableString(u.Tag+":"+u.URL))
+	}
+	fallbackTag := conf.DNS.Fallback
+	if fallbackTag == "" {
+		fallbackTag = ups[0].Tag
+	}
+
+	// Build the dns.routing block by parsing dae's own syntax, so filters and
+	// annotations stay consistent (the same reason groups are parsed rather
+	// than hand-built).
+	dnsRouting, err := buildDNSRequestRouting(routingProgramDefaults(), conf.DNS, plan, ups, fallbackTag)
+	if err != nil {
+		return nil, err
+	}
+	daeConf.Dns.Routing = dnsRouting
 	return daeConf, nil
 }
 
@@ -268,6 +292,91 @@ routing {
 
 // resolveWanInterfaces expands the "auto" placeholder into the interfaces that
 // carry a default route, mirroring dae's own preprocessing.
+
+// defaultDNSUpstreams mirrors lancfg's defaults for callers that pass a config
+// built without them (tests, or a programmatic config).
+func defaultDNSUpstreams() []lancfg.DNSUpstream {
+	return []lancfg.DNSUpstream{
+		{Tag: "alidns", URL: "tcp+udp://223.5.5.5:53"},
+		{Tag: "googledns", URL: "tcp+udp://8.8.8.8:53"},
+	}
+}
+
+// routingProgramDefaults is the minimal text dae needs to accept a routing
+// section; only the dns block is read back.
+func routingProgramDefaults() string {
+	return "global { wan_interface: auto } routing { fallback: direct }"
+}
+
+// buildDNSRequestRouting produces dns.routing where the configured suffixes
+// resolve through a proxy group and everything else uses the local upstream.
+func buildDNSRequestRouting(base string, dnsCfg lancfg.DNS, plan *Plan, ups []lancfg.DNSUpstream, fallbackTag string) (config.DnsRouting, error) {
+	var rules strings.Builder
+	for _, split := range dnsCfg.Splits {
+		group := ""
+		for _, b := range plan.Binds {
+			if split.Node != "" {
+				if b.Node == split.Node {
+					group = b.Group
+					break
+				}
+				continue
+			}
+			if b.Group != "" {
+				group = b.Group
+				break
+			}
+		}
+		if group == "" {
+			// No bound node can answer: keep these domains on the local
+			// upstream rather than failing the whole build.
+			continue
+		}
+		for _, domain := range split.Domains {
+			fmt.Fprintf(&rules, "qname(suffix: %s) -> %s\n", domain, group)
+		}
+	}
+
+	var up strings.Builder
+	for _, u := range ups {
+		fmt.Fprintf(&up, "    %s: '%s'\n", u.Tag, u.URL)
+	}
+	src := fmt.Sprintf(`%s
+dns {
+    upstream {
+%s    }
+    routing {
+        request {
+%s            fallback: %s
+        }
+        response {
+            fallback: accept
+        }
+    }
+}`, base, up.String(), indentLines(rules.String(), "            "), fallbackTag)
+
+	sections, err := config_parser.Parse(src)
+	if err != nil {
+		return config.DnsRouting{}, fmt.Errorf("build dns routing: %w", err)
+	}
+	parsed, err := config.New(sections)
+	if err != nil {
+		return config.DnsRouting{}, fmt.Errorf("parse dns routing: %w", err)
+	}
+	return parsed.Dns.Routing, nil
+}
+
+func indentLines(s, prefix string) string {
+	if s == "" {
+		return ""
+	}
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	for i, l := range lines {
+		lines[i] = prefix + l
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
 func resolveWanInterfaces(ifnames []string) ([]string, error) {
 	out := make([]string, 0, len(ifnames))
 	for _, name := range ifnames {

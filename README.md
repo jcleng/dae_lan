@@ -74,7 +74,7 @@ dae 的 routing matcher 按**连接**匹配，没有 ingress-interface 条件。
 
 ## 配置
 
-仅有 4 个 section，其余（`subscription` / `group` / `routing` / `dns`）在解析阶段直接报错，避免"写了却无效"。
+仅支持 5 个 section：`global` / `node` / `bind` / `dns` / `api`。其余（`subscription` / `group` / `routing`）在解析阶段直接报错，避免"写了却无效"。
 
 ```dae
 global {
@@ -95,11 +95,26 @@ bind {
     #br-*: hk1                        # 通配符：所有 br- 网卡都走 hk1
 }
 
+dns {
+    upstream {
+        alidns: 'tcp+udp://223.5.5.5:53'
+        googledns: 'tcp+udp://8.8.8.8:53'
+    }
+    fallback: alidns
+    proxy {                            # 这些域名走代理节点解析
+        google.com
+        googleapis.com
+        gstatic.com
+    }
+}
+
 api {
     listen: '0.0.0.0:8090'
     #secret: 'change-me'
 }
 ```
+
+> **DNS 的两个坑**：上游不能写 `127.0.0.1`（dae 在独立 netns 里解析，那里没有你的 loopback DNS）；Google 域名需通过 `proxy` 块走代理解析，否则国内解析器返回污染结果，Google Play 会登录失败。默认值已处理这两点。
 
 完整示例见 [`dae_lan/config.example.dae`](dae_lan/config.example.dae)，更多说明见 [`dae_lan/README.md`](dae_lan/README.md)。
 

@@ -38,6 +38,35 @@ bind {
     br-6409eb79133b: us1
 }
 
+# DNS. Optional: the defaults below are what dae_lan uses when this section is
+# absent, and they are chosen so a China-hosted host still resolves Google.
+dns {
+    # Tagged resolvers. The first is the primary; dae picks among them by
+    # latency. Do NOT use a loopback address here (127.0.0.1:53 from dnsmasq or
+    # v2raya): dae resolves inside its own netns, where that socket does not
+    # exist, and every query would fail with SERVFAIL.
+    upstream {
+        alidns: 'tcp+udp://223.5.5.5:53'
+        googledns: 'tcp+udp://8.8.8.8:53'
+    }
+
+    # Upstream used for anything not matched by `proxy`.
+    fallback: alidns
+
+    # Resolve these suffixes through a proxy node instead of the local
+    # resolver. A China-hosted resolver returns polluted answers for them,
+    # which is what breaks Google Play sign-in.
+    # Writing this block replaces the defaults entirely.
+    proxy {
+        google.com
+        googleapis.com
+        gstatic.com
+        googleusercontent.com
+        googlevideo.com
+        android.com
+    }
+}
+
 # Web UI for switching a bridge's node at runtime.
 api {
     listen: '0.0.0.0:8090'

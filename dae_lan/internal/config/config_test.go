@@ -138,3 +138,96 @@ func TestExampleConfigValid(t *testing.T) {
 		t.Fatalf("example config invalid: %v", err)
 	}
 }
+
+func TestDNSSectionParsing(t *testing.T) {
+	conf, err := Parse(`
+node { hk1: 'socks5://10.0.0.1:1080' }
+bind { waydroid0: hk1 }
+dns {
+    upstream {
+        alidns: 'udp://223.5.5.5:53'
+        googledns: 'tls://8.8.8.8:853'
+    }
+    fallback: googledns
+    proxy {
+        google.com
+        example.org
+    }
+}
+`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(conf.DNS.Upstream) != 2 {
+		t.Fatalf("upstream = %+v", conf.DNS.Upstream)
+	}
+	if conf.DNS.Upstream[1].Tag != "googledns" || conf.DNS.Upstream[1].URL != "tls://8.8.8.8:853" {
+		t.Fatalf("upstream[1] = %+v", conf.DNS.Upstream[1])
+	}
+	if conf.DNS.Fallback != "googledns" {
+		t.Fatalf("fallback = %q", conf.DNS.Fallback)
+	}
+	if len(conf.DNS.Splits) != 1 || len(conf.DNS.Splits[0].Domains) != 2 {
+		t.Fatalf("splits = %+v", conf.DNS.Splits)
+	}
+}
+
+// Defaults must be usable without a dns section: a loopback-only resolver is
+// unreachable from daens, so the default has to be a routed public resolver.
+func TestDNSDefaultsAreRouted(t *testing.T) {
+	conf, err := Parse(`
+node { hk1: 'socks5://10.0.0.1:1080' }
+bind { waydroid0: hk1 }
+`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(conf.DNS.Upstream) == 0 {
+		t.Fatal("no default upstream")
+	}
+	for _, u := range conf.DNS.Upstream {
+		if strings.Contains(u.URL, "127.0.0.1") || strings.Contains(u.URL, "localhost") {
+			t.Fatalf("default upstream %q is loopback; unreachable from daens", u.URL)
+		}
+	}
+	if conf.DNS.Fallback == "" {
+		t.Fatal("default fallback missing")
+	}
+	// Google domains must be split by default, otherwise Play sign-in breaks
+	// on a polluted resolver.
+	var all []string
+	for _, s := range conf.DNS.Splits {
+		all = append(all, s.Domains...)
+	}
+	joined := strings.Join(all, ",")
+	for _, want := range []string{"google.com", "googleapis.com", "gstatic.com"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("default splits missing %q: %v", want, all)
+		}
+	}
+}
+
+func TestDNSRejectsUnknownFallback(t *testing.T) {
+	_, err := Parse(`
+node { hk1: 'socks5://10.0.0.1:1080' }
+bind { waydroid0: hk1 }
+dns {
+    upstream { alidns: 'udp://223.5.5.5:53' }
+    fallback: nosuch
+}
+`)
+	if err == nil || !strings.Contains(err.Error(), "not one of the declared upstreams") {
+		t.Fatalf("expected fallback error, got %v", err)
+	}
+}
+
+func TestDNSRejectsUntaggedUpstream(t *testing.T) {
+	_, err := Parse(`
+node { hk1: 'socks5://10.0.0.1:1080' }
+bind { waydroid0: hk1 }
+dns { upstream { 'udp://223.5.5.5:53' } }
+`)
+	if err == nil || !strings.Contains(err.Error(), "needs a tag") {
+		t.Fatalf("expected tag error, got %v", err)
+	}
+}
