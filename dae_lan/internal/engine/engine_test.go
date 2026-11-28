@@ -2,6 +2,7 @@ package engine
 
 import (
 	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -287,5 +288,87 @@ bind { br-1a99ccdb6959: hk1 }
 	}
 	if !daeConf.Dns.OptimisticCache {
 		t.Fatal("Dns.OptimisticCache must default to true")
+	}
+}
+
+// Regression: control.FilterAndAnnotate rejects a group whose Filter and
+// FilterAnnotation slices differ in length, and the failure only shows up at
+// startup ("[CODE BUG]: unmatched annotations length: 1 filters and 0
+// annotations"). Groups must therefore be produced by dae's section parser,
+// which pairs each filter with an annotation.
+func TestGroupsHavePairedAnnotations(t *testing.T) {
+	conf := mustConfig(t, `
+node {
+    hk1: 'socks5://127.0.0.1:20170'
+    us1: 'socks5://127.0.0.1:24001'
+}
+bind {
+    br-1a99ccdb6959: hk1
+    br-6409eb79133b: us1
+}
+`)
+	plan := &Plan{Binds: []ResolvedBind{
+		{Interface: "br-1a99ccdb6959", Node: "hk1", Group: NodeGroupName("hk1"), Subnets: []string{"172.20.0.0/16"}},
+		{Interface: "br-6409eb79133b", Node: "us1", Group: NodeGroupName("us1"), Subnets: []string{"192.168.48.0/20"}},
+	}}
+	daeConf, err := BuildDaeConfig(conf, plan)
+	if err != nil {
+		t.Fatalf("BuildDaeConfig: %v", err)
+	}
+	if len(daeConf.Group) != 2 {
+		t.Fatalf("groups = %d, want 2", len(daeConf.Group))
+	}
+	for _, g := range daeConf.Group {
+		if len(g.Filter) != len(g.FilterAnnotation) {
+			t.Fatalf("group %q: %d filters but %d annotations", g.Name, len(g.Filter), len(g.FilterAnnotation))
+		}
+		if len(g.Filter) == 0 {
+			t.Fatalf("group %q has no filter, it would match every node", g.Name)
+		}
+		if g.Policy == nil {
+			t.Fatalf("group %q has no policy", g.Name)
+		}
+	}
+}
+
+// Regression: dae splits each dns.upstream on the first ':' to find the tag,
+// then url.Parse's the remainder. A bare link fails with "has no tag", and a
+// space or quote after the tag becomes part of the URL and fails to parse --
+// both only surface at startup, after the datapath is loaded.
+func TestDnsUpstreamIsTaggedAndParsable(t *testing.T) {
+	conf := mustConfig(t, `
+node { hk1: 'socks5://127.0.0.1:20170' }
+bind { br-1a99ccdb6959: hk1 }
+`)
+	plan := &Plan{Binds: []ResolvedBind{
+		{Interface: "br-1a99ccdb6959", Node: "hk1", Group: NodeGroupName("hk1"), Subnets: []string{"172.20.0.0/16"}},
+	}}
+	daeConf, err := BuildDaeConfig(conf, plan)
+	if err != nil {
+		t.Fatalf("BuildDaeConfig: %v", err)
+	}
+	if len(daeConf.Dns.Upstream) == 0 {
+		t.Fatal("dns.upstream must not be empty")
+	}
+	for _, raw := range daeConf.Dns.Upstream {
+		s := string(raw)
+		i := strings.Index(s, ":")
+		if i <= 0 {
+			t.Fatalf("upstream %q has no tag", s)
+		}
+		tag, link := s[:i], s[i+1:]
+		if strings.TrimSpace(tag) != tag || tag == "" {
+			t.Fatalf("upstream %q has a malformed tag %q", s, tag)
+		}
+		if strings.TrimSpace(link) != link {
+			t.Fatalf("upstream %q has whitespace after the tag; dae would fail to parse", s)
+		}
+		u, err := url.Parse(link)
+		if err != nil {
+			t.Fatalf("upstream %q: url parse of %q: %v", s, link, err)
+		}
+		if u.Scheme == "" || u.Host == "" {
+			t.Fatalf("upstream %q parsed to scheme=%q host=%q", s, u.Scheme, u.Host)
+		}
 	}
 }

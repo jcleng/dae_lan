@@ -173,21 +173,20 @@ func BuildDaeConfig(conf *lancfg.Config, plan *Plan) (*config.Config, error) {
 	}
 
 	used := plan.ReferencedNodes()
-	groupsByName := make(map[string]config.Group)
+	var usedNodes []lancfg.Node
 	for _, node := range conf.Nodes {
-		if !used[node.Name] {
-			continue
+		if used[node.Name] {
+			usedNodes = append(usedNodes, node)
 		}
-		g, err := buildNodeGroup(node)
-		if err != nil {
-			return nil, err
-		}
-		groupsByName[g.Name] = g
-		daeConf.Group = append(daeConf.Group, g)
 	}
-	if len(daeConf.Group) == 0 {
+	if len(usedNodes) == 0 {
 		return nil, fmt.Errorf("no nodes are used by any bind")
 	}
+	groups, err := buildNodeGroups(usedNodes)
+	if err != nil {
+		return nil, err
+	}
+	daeConf.Group = groups
 
 	// 2. Deterministic group order keeps reload diffs stable.
 	sort.Slice(daeConf.Group, func(i, j int) bool { return daeConf.Group[i].Name < daeConf.Group[j].Name })
@@ -202,7 +201,10 @@ func BuildDaeConfig(conf *lancfg.Config, plan *Plan) (*config.Config, error) {
 	// 4. DNS: keep dae's defaults (cache size, optimistic cache) and only
 	//    supply the upstream dae_lan needs for bootstrap lookups.
 	daeConf.Dns = defaults.Dns
-	daeConf.Dns.Upstream = []config.KeyableString{"tcp+udp://8.8.8.8:53"}
+	// dae parses upstreams as "<tag>:<scheme://host:port>" by splitting on the
+	// first colon, so a bare link is rejected ("has no tag") and any space or
+	// quote after the tag becomes part of the URL and breaks url.Parse.
+	daeConf.Dns.Upstream = []config.KeyableString{"google:tcp+udp://8.8.8.8:53"}
 	daeConf.Dns.Routing = config.DnsRouting{
 		Request:  config.DnsRequestRouting{Fallback: "asis"},
 		Response: config.DnsResponseRouting{Fallback: "accept"},
@@ -255,27 +257,43 @@ func buildDaeGlobal(conf *lancfg.Config, defaults config.Global, plan *Plan) con
 	return g
 }
 
-// buildNodeGroup creates a group that selects exactly one node by name.
+// buildNodeGroups creates one group per node, each selecting exactly that
+// node by name.
 //
-// dae names a `<tag>:`-prefixed node "tag" is not how node names work; the
-// node pool names nodes after their display tag/host. To make selection
-// exact and robust, we pin the group to the node's own name via keyword
-// filter, falling back to a single-dialer group when the name is ambiguous.
-func buildNodeGroup(node lancfg.Node) (config.Group, error) {
-	name := NodeGroupName(node.Name)
-	// filter: name(full: <node name>) pins the group to exactly this node.
-	filter := &config_parser.Function{
-		Name:   "name",
-		Params: []*config_parser.Param{{Key: "keyword", Val: node.Name}},
+// Groups are built by parsing dae's own section syntax rather than by filling
+// config.Group literals: FilterAnnotation is populated by dae's section parser
+// (mapstructure:"_"), and control.FilterAndAnnotate rejects a group whose
+// filter and annotation slices differ in length. Hand-building the literal
+// yields 1 filter and 0 annotations, which fails at startup with
+// "[CODE BUG]: unmatched annotations length: 1 filters and 0 annotations".
+func buildNodeGroups(nodes []lancfg.Node) ([]config.Group, error) {
+	// config.New requires the global and routing sections; the values are
+	// irrelevant here, only group is read back.
+	var b strings.Builder
+	b.WriteString("global { wan_interface: auto }\n")
+	b.WriteString("routing { fallback: direct }\n")
+	b.WriteString("group {\n")
+	for _, node := range nodes {
+		// keyword matches the node's own display name, pinning the group to it.
+		fmt.Fprintf(&b, "    %s {\n", NodeGroupName(node.Name))
+		fmt.Fprintf(&b, "        filter: name(keyword: %q)\n", node.Name)
+		b.WriteString("        policy: min\n")
+		b.WriteString("    }\n")
 	}
-	// policy: min picks the lowest-latency member of the (single-node) group,
-	// so the group stays healthy-checked like a normal dae outbound.
-	policy := []*config_parser.Function{{Name: "min"}}
-	return config.Group{
-		Name:   name,
-		Filter: [][]*config_parser.Function{{filter}},
-		Policy: policy,
-	}, nil
+	b.WriteString("}\n")
+
+	sections, err := config_parser.Parse(b.String())
+	if err != nil {
+		return nil, fmt.Errorf("build node groups: %w", err)
+	}
+	parsed, err := config.New(sections)
+	if err != nil {
+		return nil, fmt.Errorf("parse node groups: %w", err)
+	}
+	if len(parsed.Group) != len(nodes) {
+		return nil, fmt.Errorf("built %d groups for %d nodes", len(parsed.Group), len(nodes))
+	}
+	return parsed.Group, nil
 }
 
 // buildRouting emits `sip(<subnet>) -> <group>` for every resolved bind, plus
