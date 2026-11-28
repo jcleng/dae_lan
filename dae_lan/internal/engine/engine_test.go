@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -236,5 +237,55 @@ bind { br-1a99ccdb6959: hk1 }
 	}
 	if s, ok := daeConf.Routing.Fallback.(string); !ok || s != "direct" {
 		t.Fatalf("fallback = %#v, want direct", daeConf.Routing.Fallback)
+	}
+}
+
+// Regression: dae calls netip.MustParseAddrPort(global.FallbackResolver) when
+// no SystemDNSResolver is supplied, so an empty value panics the process at
+// startup -- after the eBPF datapath has already loaded. dae_lan builds
+// config.Global as a struct literal, which bypasses dae's mapstructure
+// defaults, so every default dae relies on must survive the translation.
+func TestGlobalKeepsDaeDefaults(t *testing.T) {
+	conf := mustConfig(t, `
+node { hk1: 'socks5://127.0.0.1:20170' }
+bind { br-1a99ccdb6959: hk1 }
+`)
+	plan := &Plan{Binds: []ResolvedBind{
+		{Interface: "br-1a99ccdb6959", Node: "hk1", Group: NodeGroupName("hk1"), Subnets: []string{"172.20.0.0/16"}},
+	}}
+	daeConf, err := BuildDaeConfig(conf, plan)
+	if err != nil {
+		t.Fatalf("BuildDaeConfig: %v", err)
+	}
+	g := daeConf.Global
+
+	if g.FallbackResolver == "" {
+		t.Fatal("FallbackResolver must not be empty: dae panics on netip.MustParseAddrPort(\"\")")
+	}
+	if _, err := netip.ParseAddrPort(g.FallbackResolver); err != nil {
+		t.Fatalf("FallbackResolver %q is not a valid ip:port: %v", g.FallbackResolver, err)
+	}
+	if len(g.TcpCheckUrl) == 0 {
+		t.Fatal("TcpCheckUrl must have a default, or health checks cannot run")
+	}
+	if len(g.UdpCheckDns) == 0 {
+		t.Fatal("UdpCheckDns must have a default")
+	}
+	if g.DialMode == "" {
+		t.Fatal("DialMode must have a default")
+	}
+	if g.CheckInterval <= 0 {
+		t.Fatal("CheckInterval must be positive")
+	}
+	if g.BpfConnStateMapSize == 0 {
+		t.Fatal("BpfConnStateMapSize must have a default")
+	}
+	// A zero MaxCacheSize means "unlimited" in dae, which is a silent behaviour
+	// change from the documented 65536.
+	if daeConf.Dns.MaxCacheSize == 0 {
+		t.Fatal("Dns.MaxCacheSize must have a default")
+	}
+	if !daeConf.Dns.OptimisticCache {
+		t.Fatal("Dns.OptimisticCache must default to true")
 	}
 }

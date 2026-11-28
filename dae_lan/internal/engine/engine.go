@@ -155,11 +155,18 @@ func BuildDaeConfig(conf *lancfg.Config, plan *Plan) (*config.Config, error) {
 		return nil, fmt.Errorf("nil config or plan")
 	}
 
+	// 0. Ask dae for its own defaults before overriding anything, so options
+	//    dae_lan does not expose keep their documented values.
+	defaults, err := daeDefaults()
+	if err != nil {
+		return nil, err
+	}
+
 	// 1. tagToNodeList is delivered through config.Subscription; we instead
 	//    pass nodes via the `node` section and let dae tag them, then build
 	//    groups filtered by exact node name.
 	daeConf := &config.Config{}
-	daeConf.Global = buildDaeGlobal(conf, plan)
+	daeConf.Global = buildDaeGlobal(conf, defaults.Global, plan)
 
 	for _, node := range conf.Nodes {
 		daeConf.Node = append(daeConf.Node, config.KeyableString(node.Link))
@@ -192,19 +199,46 @@ func BuildDaeConfig(conf *lancfg.Config, plan *Plan) (*config.Config, error) {
 	}
 	daeConf.Routing = *routing
 
-	// 4. DNS: keep dae's defaults; dae requires the section to exist.
-	daeConf.Dns = config.Dns{
-		Upstream: []config.KeyableString{"tcp+udp://8.8.8.8:53"},
-		Routing: config.DnsRouting{
-			Request:  config.DnsRequestRouting{Fallback: "asis"},
-			Response: config.DnsResponseRouting{Fallback: "accept"},
-		},
+	// 4. DNS: keep dae's defaults (cache size, optimistic cache) and only
+	//    supply the upstream dae_lan needs for bootstrap lookups.
+	daeConf.Dns = defaults.Dns
+	daeConf.Dns.Upstream = []config.KeyableString{"tcp+udp://8.8.8.8:53"}
+	daeConf.Dns.Routing = config.DnsRouting{
+		Request:  config.DnsRequestRouting{Fallback: "asis"},
+		Response: config.DnsResponseRouting{Fallback: "accept"},
 	}
 	return daeConf, nil
 }
 
-func buildDaeGlobal(conf *lancfg.Config, plan *Plan) config.Global {
-	g := config.Global{}
+// daeDefaults parses a minimal but valid dae config so dae itself fills in
+// every `default:""` tag. dae_lan builds config.Global as a struct literal,
+// which bypasses mapstructure and therefore all of dae's defaults. Leaving a
+// field like FallbackResolver empty makes dae panic on
+// netip.MustParseAddrPort(""), and a zero MaxCacheSize silently means
+// "unlimited" rather than the documented 65536.
+func daeDefaults() (*config.Config, error) {
+	const minimal = `
+global {
+    wan_interface: auto
+}
+routing {
+    fallback: direct
+}
+`
+	sections, err := config_parser.Parse(minimal)
+	if err != nil {
+		return nil, fmt.Errorf("parse built-in dae defaults: %w", err)
+	}
+	conf, err := config.New(sections)
+	if err != nil {
+		return nil, fmt.Errorf("build dae defaults: %w", err)
+	}
+	return conf, nil
+}
+
+func buildDaeGlobal(conf *lancfg.Config, defaults config.Global, plan *Plan) config.Global {
+	// Start from dae's own defaults so unset options stay valid.
+	g := defaults
 	g.TproxyPort = uint16(conf.Global.TproxyPort)
 	g.TproxyPortProtect = true
 	g.LogLevel = conf.Global.LogLevel
