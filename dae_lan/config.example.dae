@@ -1,0 +1,46 @@
+# dae_lan configuration
+#
+# dae_lan proxies ONLY the docker bridges listed in `bind`, each through the
+# node you pick. Every other interface (eth0, wlan0, the host itself, other
+# bridges) is left completely alone.
+#
+# Sections: global, node, bind, api. Anything else is rejected on purpose.
+
+global {
+    # Port used internally by the eBPF datapath. Not an HTTP/SOCKS port.
+    tproxy_port: 12345
+
+    # error | warn | info | debug | trace
+    log_level: info
+
+    # How dae reaches the internet. "auto" (default) lets dae detect it.
+    wan_interface: auto
+
+    # Enable dae's kernel-parameter bootstrap (ip_forward, send_redirects).
+    auto_config_kernel_parameter: true
+
+    # Optional; leave unset to use dae's default (30ms).
+    #sniffing_timeout: 30ms
+}
+
+# The ONLY traffic definition dae_lan accepts. Links support ss, ssr, vmess,
+# vless, trojan, tuic, juicity, hysteria2, socks5, http, https, and chains
+# ('a -> b').
+node {
+    hk1: 'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ@example.com:8443#HK-1'
+    us1: 'vmess://eyJhZGQiOiJleGFtcGxlLmNvbSIsInBvcnQiOiI0NDMiLCJpZCI6InV1aWQiLCJuZXQiOiJ3cyJ9'
+}
+
+# Which bridge uses which node. Multiple interfaces, multiple nodes.
+# A trailing wildcard ("br-*") binds every matching bridge to the same node.
+bind {
+    br-1a99ccdb6959: hk1
+    br-6409eb79133b: us1
+}
+
+# Web UI for switching a bridge's node at runtime.
+api {
+    listen: '0.0.0.0:8090'
+    # Optional shared secret; when set, the UI needs ?secret=... once.
+    #secret: 'change-me'
+}

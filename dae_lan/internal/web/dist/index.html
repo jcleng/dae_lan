@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dae_lan — 网卡代理节点</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --border: #262b36;
+    --text: #e6e9ef; --muted: #8b93a7; --accent: #4f8cff; --ok: #35c46b; --warn: #e0a33e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px;
+    padding: 16px 24px; border-bottom: 1px solid var(--border); background: var(--panel);
+  }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; letter-spacing: .3px; }
+  header .meta { color: var(--muted); font-size: 12px; }
+  main { padding: 24px; max-width: 1100px; margin: 0 auto; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 18px 20px; margin-bottom: 20px;
+  }
+  .card h2 { font-size: 14px; margin: 0 0 14px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .6px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { font-size: 12px; color: var(--muted); font-weight: 500; }
+  tr:last-child td { border-bottom: none; }
+  code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12.5px; }
+  .ifname { color: var(--accent); }
+  .subnets { color: var(--muted); font-size: 12px; }
+  select {
+    background: #0d1017; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 10px; font-size: 13px; min-width: 160px;
+  }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 11px; }
+  .badge.ok { background: rgba(53,196,107,.15); color: var(--ok); }
+  .badge.warn { background: rgba(224,163,62,.15); color: var(--warn); }
+  .badge.off { background: rgba(139,147,167,.15); color: var(--muted); }
+  .toast {
+    position: fixed; right: 24px; bottom: 24px; padding: 12px 18px; border-radius: 8px;
+    background: #1d2430; border: 1px solid var(--border); opacity: 0; transition: opacity .25s;
+    pointer-events: none; font-size: 13px;
+  }
+  .toast.show { opacity: 1; }
+  .toast.err { border-color: #7a2f34; color: #ff9aa2; }
+  .empty { color: var(--muted); padding: 8px 0; }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>dae_lan</h1>
+  <span class="meta" id="meta">加载中…</span>
+</header>
+<main>
+  <div class="card">
+    <h2>网卡 → 节点</h2>
+    <table>
+      <thead>
+        <tr><th>网卡 (lan_interface)</th><th>子网</th><th>代理节点</th><th>状态</th></tr>
+      </thead>
+      <tbody id="rows"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody>
+    </table>
+    <div class="hint">切换节点后立即生效。未在此列出的网卡不会被代理。</div>
+  </div>
+
+  <div class="card">
+    <h2>已声明节点</h2>
+    <table>
+      <thead><tr><th>名称</th><th>链接</th></tr></thead>
+      <tbody id="nodes"><tr><td colspan="2" class="empty">加载中…</td></tr></tbody>
+    </table>
+  </div>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+const state = { nodes: [], interfaces: [], secret: '' };
+
+// A secret can be supplied as ?secret=... and is then kept for the session.
+const params = new URLSearchParams(location.search);
+if (params.get('secret')) {
+  sessionStorage.setItem('daeLanSecret', params.get('secret'));
+}
+state.secret = sessionStorage.getItem('daeLanSecret') || '';
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (state.secret) headers['X-Dae-Lan-Secret'] = state.secret;
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+  if (!res.ok) throw new Error((data && data.error) || res.status + ' ' + res.statusText);
+  return data;
+}
+
+function toast(msg, isErr) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'toast show' + (isErr ? ' err' : '');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.className = 'toast'; }, 2600);
+}
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+  ));
+}
+
+async function load() {
+  try {
+    const st = await api('/api/status');
+    state.nodes = st.nodes || [];
+    state.interfaces = st.interfaces || [];
+
+    document.getElementById('meta').textContent =
+      `${st.node_count} 个节点 · ${st.bind_count} 个绑定 · 运行 ${st.uptime}`;
+
+    const rows = document.getElementById('rows');
+    if (!state.interfaces.length) {
+      rows.innerHTML = '<tr><td colspan="4" class="empty">未发现 docker 网卡（br-*）</td></tr>';
+    } else {
+      rows.innerHTML = state.interfaces.map(it => {
+        const options = ['<option value="">— 不代理 —</option>']
+          .concat(state.nodes.map(n =>
+            `<option value="${esc(n.name)}"${n.name === it.node ? ' selected' : ''}>${esc(n.name)}</option>`
+          )).join('');
+        const subnet = (it.subnets || []).join(', ') || '<span class="badge warn">无地址</span>';
+        const badge = it.bound
+          ? (it.exists ? '<span class="badge ok">代理中</span>' : '<span class="badge warn">等待网卡</span>')
+          : '<span class="badge off">未绑定</span>';
+        return `<tr>
+          <td><code class="ifname">${esc(it.interface)}</code></td>
+          <td class="subnets">${subnet}</td>
+          <td><select data-iface="${esc(it.interface)}">${options}</select></td>
+          <td>${badge}</td>
+        </tr>`;
+      }).join('');
+      rows.querySelectorAll('select').forEach(sel => {
+        sel.addEventListener('change', () => bind(sel.dataset.iface, sel.value));
+      });
+    }
+
+    const nodes = document.getElementById('nodes');
+    if (!state.nodes.length) {
+      nodes.innerHTML = '<tr><td colspan="2" class="empty">config.dae 里没有 node 声明</td></tr>';
+    } else {
+      nodes.innerHTML = state.nodes.map(n => `<tr>
+        <td><code>${esc(n.name)}</code></td>
+        <td class="subnets" style="word-break:break-all">${esc(n.link)}</td>
+      </tr>`).join('');
+    }
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function bind(iface, node) {
+  try {
+    await api('/api/bind', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ interface: iface, node: node })
+    });
+    toast(node ? `${iface} → ${node}` : `${iface} 已取消代理`);
+    await load();
+  } catch (e) {
+    toast(e.message, true);
+    await load();
+  }
+}
+
+load();
+setInterval(load, 5000);
+</script>
+</body>
+</html>

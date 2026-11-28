@@ -1,0 +1,240 @@
+package engine
+
+import (
+	"strings"
+	"testing"
+
+	lancfg "github.com/daeuniverse/dae/dae_lan/internal/config"
+)
+
+func mustConfig(t *testing.T, text string) *lancfg.Config {
+	t.Helper()
+	conf, err := lancfg.Parse(text)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	return conf
+}
+
+// TestBuildDaeConfigMapsEachInterfaceToItsOwnNode is the core requirement:
+// two bridges, two different nodes, expressed as source-subnet rules.
+func TestBuildDaeConfigMapsEachInterfaceToItsOwnNode(t *testing.T) {
+	conf := mustConfig(t, `
+node {
+    hk1: 'ss://a@example.com:1'
+    us1: 'vmess://b'
+}
+bind {
+    br-1a99ccdb6959: hk1
+    br-6409eb79133b: us1
+}
+`)
+	plan := &Plan{
+		Binds: []ResolvedBind{
+			{Interface: "br-1a99ccdb6959", Node: "hk1", Group: NodeGroupName("hk1"), Subnets: []string{"172.18.0.0/16"}},
+			{Interface: "br-6409eb79133b", Node: "us1", Group: NodeGroupName("us1"), Subnets: []string{"172.19.0.0/16"}},
+		},
+	}
+	daeConf, err := BuildDaeConfig(conf, plan)
+	if err != nil {
+		t.Fatalf("BuildDaeConfig: %v", err)
+	}
+
+	// Both nodes are declared to dae.
+	if len(daeConf.Node) != 2 {
+		t.Fatalf("nodes = %d, want 2", len(daeConf.Node))
+	}
+	// One group per used node.
+	if len(daeConf.Group) != 2 {
+		t.Fatalf("groups = %d, want 2", len(daeConf.Group))
+	}
+	// Fallback must be direct: unbound traffic is never proxied.
+	fallback := daeConf.Routing.Fallback
+	if s, ok := fallback.(string); !ok || s != "direct" {
+		t.Fatalf("fallback = %#v, want direct", fallback)
+	}
+	// Two sip rules, each pointing at the right group.
+	if len(daeConf.Routing.Rules) != 2 {
+		t.Fatalf("rules = %d, want 2", len(daeConf.Routing.Rules))
+	}
+	got := map[string]string{}
+	for _, rule := range daeConf.Routing.Rules {
+		if len(rule.AndFunctions) != 1 || rule.AndFunctions[0].Name != "sip" {
+			t.Fatalf("unexpected rule shape: %v", rule.String(true, false, false))
+		}
+		subnet := rule.AndFunctions[0].Params[0].Val
+		got[subnet] = rule.Outbound.Name
+	}
+	if got["172.18.0.0/16"] != NodeGroupName("hk1") {
+		t.Fatalf("172.18.0.0/16 -> %q", got["172.18.0.0/16"])
+	}
+	if got["172.19.0.0/16"] != NodeGroupName("us1") {
+		t.Fatalf("172.19.0.0/16 -> %q", got["172.19.0.0/16"])
+	}
+	// dae must be told to bind both interfaces.
+	if len(daeConf.Global.LanInterface) != 2 {
+		t.Fatalf("lan_interface = %v", daeConf.Global.LanInterface)
+	}
+}
+
+// A node declared but not used by any bind must not be dialed.
+func TestUnusedNodeGetsNoGroup(t *testing.T) {
+	conf := mustConfig(t, `
+node {
+    hk1: 'ss://a@example.com:1'
+    unused: 'ss://zzz@example.com:9'
+}
+bind { br-1a99ccdb6959: hk1 }
+`)
+	plan := &Plan{Binds: []ResolvedBind{
+		{Interface: "br-1a99ccdb6959", Node: "hk1", Group: NodeGroupName("hk1"), Subnets: []string{"172.18.0.0/16"}},
+	}}
+	daeConf, err := BuildDaeConfig(conf, plan)
+	if err != nil {
+		t.Fatalf("BuildDaeConfig: %v", err)
+	}
+	if len(daeConf.Group) != 1 {
+		t.Fatalf("groups = %d, want 1", len(daeConf.Group))
+	}
+	if daeConf.Group[0].Name != NodeGroupName("hk1") {
+		t.Fatalf("group = %q", daeConf.Group[0].Name)
+	}
+}
+
+// One node shared by two bridges produces one group and two rules.
+func TestTwoInterfacesSameNode(t *testing.T) {
+	conf := mustConfig(t, `
+node { hk1: 'ss://a@example.com:1' }
+bind {
+    br-1a99ccdb6959: hk1
+    br-6409eb79133b: hk1
+}
+`)
+	plan := &Plan{Binds: []ResolvedBind{
+		{Interface: "br-1a99ccdb6959", Node: "hk1", Group: NodeGroupName("hk1"), Subnets: []string{"172.18.0.0/16"}},
+		{Interface: "br-6409eb79133b", Node: "hk1", Group: NodeGroupName("hk1"), Subnets: []string{"172.19.0.0/16"}},
+	}}
+	daeConf, err := BuildDaeConfig(conf, plan)
+	if err != nil {
+		t.Fatalf("BuildDaeConfig: %v", err)
+	}
+	if len(daeConf.Group) != 1 {
+		t.Fatalf("groups = %d, want 1", len(daeConf.Group))
+	}
+	if len(daeConf.Routing.Rules) != 2 {
+		t.Fatalf("rules = %d, want 2", len(daeConf.Routing.Rules))
+	}
+}
+
+// An interface with several addresses yields one rule containing several
+// sip() functions, all pointing at the same node.
+func TestMultipleSubnetsOnOneInterface(t *testing.T) {
+	conf := mustConfig(t, `
+node { hk1: 'ss://a@example.com:1' }
+bind { br-1a99ccdb6959: hk1 }
+`)
+	plan := &Plan{Binds: []ResolvedBind{
+		{Interface: "br-1a99ccdb6959", Node: "hk1", Group: NodeGroupName("hk1"),
+			Subnets: []string{"172.18.0.0/16", "fd00::/64"}},
+	}}
+	daeConf, err := BuildDaeConfig(conf, plan)
+	if err != nil {
+		t.Fatalf("BuildDaeConfig: %v", err)
+	}
+	if len(daeConf.Routing.Rules) != 1 {
+		t.Fatalf("rules = %d, want 1", len(daeConf.Routing.Rules))
+	}
+	if n := len(daeConf.Routing.Rules[0].AndFunctions); n != 2 {
+		t.Fatalf("sip functions = %d, want 2", n)
+	}
+}
+
+func TestMakeSipRuleRejectsBadSubnet(t *testing.T) {
+	if _, err := makeSipRule([]string{"not-a-subnet"}, "g"); err == nil {
+		t.Fatal("expected error for invalid subnet")
+	}
+}
+
+func TestGroupNameSanitization(t *testing.T) {
+	if got := NodeGroupName("hk-1.b"); got != BindGroupPrefix+"hk_1_b" {
+		t.Fatalf("NodeGroupName = %q", got)
+	}
+	if !strings.HasPrefix(NodeGroupName("x"), BindGroupPrefix) {
+		t.Fatal("group names must be namespaced")
+	}
+}
+
+// A plan with no resolvable subnet still binds lanes but emits no rule, so
+// nothing is proxied until the bridge gets an address.
+func TestPlanWithoutSubnetsHasNoRules(t *testing.T) {
+	conf := mustConfig(t, `
+node { hk1: 'ss://a@example.com:1' }
+bind { br-1a99ccdb6959: hk1 }
+`)
+	plan := &Plan{Binds: []ResolvedBind{
+		{Interface: "br-1a99ccdb6959", Node: "hk1", Group: NodeGroupName("hk1")},
+	}}
+	daeConf, err := BuildDaeConfig(conf, plan)
+	if err != nil {
+		t.Fatalf("BuildDaeConfig: %v", err)
+	}
+	if len(daeConf.Routing.Rules) != 0 {
+		t.Fatalf("rules = %d, want 0", len(daeConf.Routing.Rules))
+	}
+	if len(daeConf.Global.LanInterface) != 1 {
+		t.Fatalf("lan_interface = %v", daeConf.Global.LanInterface)
+	}
+}
+
+func TestLANInterfacesDedup(t *testing.T) {
+	p := &Plan{Binds: []ResolvedBind{
+		{Interface: "br-a", Node: "n1"},
+		{Interface: "br-a", Node: "n1"},
+		{Interface: "br-b", Node: "n2"},
+	}}
+	got := p.LANInterfaces()
+	if len(got) != 2 {
+		t.Fatalf("LANInterfaces = %v, want 2 entries", got)
+	}
+}
+
+// The central safety property: a bridge the operator did NOT bind must never
+// appear in lan_interface or contribute a sip() rule. Reaching the internet
+// from any other interface falls through to `direct`.
+func TestUnboundBridgesAreNeverProxied(t *testing.T) {
+	conf := mustConfig(t, `
+node { hk1: 'ss://a@example.com:1' }
+bind { br-1a99ccdb6959: hk1 }
+`)
+	// Simulate a host with many bridges; only one is bound.
+	plan := &Plan{Binds: []ResolvedBind{
+		{Interface: "br-1a99ccdb6959", Node: "hk1", Group: NodeGroupName("hk1"), Subnets: []string{"172.20.0.0/16"}},
+	}}
+	daeConf, err := BuildDaeConfig(conf, plan)
+	if err != nil {
+		t.Fatalf("BuildDaeConfig: %v", err)
+	}
+
+	if len(daeConf.Global.LanInterface) != 1 || daeConf.Global.LanInterface[0] != "br-1a99ccdb6959" {
+		t.Fatalf("lan_interface = %v, want only br-1a99ccdb6959", daeConf.Global.LanInterface)
+	}
+	if len(daeConf.Routing.Rules) != 1 {
+		t.Fatalf("rules = %d, want exactly 1", len(daeConf.Routing.Rules))
+	}
+	// Every rule must be source-scoped; a rule without sip() would proxy
+	// traffic from interfaces dae_lan was never asked to touch.
+	for _, rule := range daeConf.Routing.Rules {
+		var hasSip bool
+		for _, f := range rule.AndFunctions {
+			if f.Name == "sip" {
+				hasSip = true
+			}
+		}
+		if !hasSip {
+			t.Fatalf("rule without sip() would leak proxying: %v", rule.String(true, false, false))
+		}
+	}
+	if s, ok := daeConf.Routing.Fallback.(string); !ok || s != "direct" {
+		t.Fatalf("fallback = %#v, want direct", daeConf.Routing.Fallback)
+	}
+}
