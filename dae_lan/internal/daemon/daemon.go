@@ -13,6 +13,7 @@ import (
 	"time"
 
 	lancfg "github.com/daeuniverse/dae/dae_lan/internal/config"
+	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/dae_lan/internal/engine"
 	"github.com/sirupsen/logrus"
 )
@@ -70,6 +71,36 @@ func New(opts Options) (*Daemon, error) {
 }
 
 // Start builds and serves the datapath.
+
+// warnOnLanWanOverlap reports interfaces bound as both LAN and WAN. dae allows
+// it (an interface can serve both roles), but for dae_lan it usually means the
+// operator bound the uplink by mistake, which makes proxied traffic re-enter
+// the datapath. Surfacing it beats debugging a loop later.
+func (d *Daemon) warnOnLanWanOverlap(conf *lancfg.Config, plan *engine.Plan) {
+	if plan == nil || conf == nil {
+		return
+	}
+	wan := conf.Global.WanInterface
+	for _, b := range plan.Binds {
+		if b.Interface == wan || (wan == "auto" && isDefaultRouteIface(b.Interface)) {
+			d.log.Warnf("interface %q is bound as lan_interface but also carries the default route; proxying it can loop traffic", b.Interface)
+		}
+	}
+}
+
+func isDefaultRouteIface(name string) bool {
+	wans, err := common.GetDefaultIfnames()
+	if err != nil {
+		return false
+	}
+	for _, w := range wans {
+		if w == name {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *Daemon) Start(ctx context.Context) error {
 	d.mu.Lock()
 	conf := d.effective
@@ -79,6 +110,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	d.warnOnLanWanOverlap(conf, plan)
 	daeConf, err := engine.BuildDaeConfig(conf, plan)
 	if err != nil {
 		return err

@@ -57,6 +57,58 @@ func List(patterns []string) ([]Info, error) {
 	return out, nil
 }
 
+
+// Bindable returns every interface dae_lan can reasonably offer as a
+// lan_interface, discovered by properties rather than by name.
+//
+// Name-based discovery (br-*/docker*) silently hid non-docker bridges such as
+// waydroid0, virbr0, podman0 or a TUN device, even though dae_lan's whole
+// premise is "bind any LAN interface to a node". The rules here are:
+//
+//   - skip loopback
+//   - skip dae's own devices (dae0 / dae0peer); proxying them is a loop
+//   - skip interfaces with no usable unicast address: an unnumbered veth has
+//     no subnet, so it cannot be expressed as a sip() rule
+//   - skip WAN candidates? No: the operator decides. A physical NIC is only
+//     shown, never bound implicitly.
+//
+// Down interfaces are included so a bridge that is briefly down is still
+// visible; their subnets simply come out empty.
+func Bindable() ([]Info, error) {
+	links, err := net.Interfaces()
+	if err != nil {
+		return nil, fmt.Errorf("list interfaces: %w", err)
+	}
+	var out []Info
+	for _, link := range links {
+		if !isBindableName(link.Name) {
+			continue
+		}
+		info, err := inspect(link)
+		if err != nil {
+			return nil, err
+		}
+		if len(info.Subnets) == 0 {
+			continue
+		}
+		out = append(out, info)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// isBindableName rejects devices that must never be proxied.
+func isBindableName(name string) bool {
+	switch name {
+	case "lo", "dae0", "dae0peer", "daens":
+		return false
+	}
+	// veth devices are NOT excluded by name: a veth with an address is a
+	// legitimate lan_interface. The subnet check below drops the unnumbered
+	// ones (the host side of every container), which is the real criterion.
+	return true
+}
+
 // Exists reports whether the pattern matches at least one live interface.
 func Exists(pattern string) bool {
 	links, err := net.Interfaces()

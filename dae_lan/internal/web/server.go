@@ -196,11 +196,8 @@ func (s *Server) buildStatus(conf *lancfg.Config, plan *engine.Plan) statusView 
 		for _, v := range view.Interfaces {
 			bound[v.Interface] = true
 		}
-		for _, pattern := range discoveredPatterns(conf) {
-			infos, err := iface.List([]string{pattern})
-			if err != nil {
-				continue
-			}
+		infos, err := iface.Bindable()
+		if err == nil {
 			for _, info := range infos {
 				if bound[info.Name] {
 					continue
@@ -223,23 +220,8 @@ func (s *Server) buildStatus(conf *lancfg.Config, plan *engine.Plan) statusView 
 	return view
 }
 
-// discoveredPatterns returns the docker bridge patterns to advertise.
-func discoveredPatterns(conf *lancfg.Config) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, b := range conf.Binds {
-		if seen[b.Interface] {
-			continue
-		}
-		seen[b.Interface] = true
-		out = append(out, b.Interface)
-	}
-	out = append(out, "br-*", "docker*")
-	return out
-}
-
 func (s *Server) handleInterfaces(w http.ResponseWriter, r *http.Request) {
-	infos, err := iface.List([]string{"br-*", "docker*", "veth*"})
+	infos, err := iface.Bindable()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

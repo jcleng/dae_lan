@@ -48,3 +48,36 @@ func TestListSkipsLoopback(t *testing.T) {
 		t.Fatalf("loopback must be skipped, got %v", infos)
 	}
 }
+
+// Regression: discovery used to be a hardcoded {"br-*","docker*","veth*"}
+// pattern list, which silently hid every non-docker bridge (waydroid0,
+// virbr0, podman0) and TUN devices, even though dae_lan exists to bind an
+// arbitrary LAN interface.
+func TestBindableIsNotDockerOnly(t *testing.T) {
+	infos, err := Bindable()
+	if err != nil {
+		t.Fatalf("Bindable: %v", err)
+	}
+	for _, info := range infos {
+		if info.Name == "lo" || info.Name == "dae0" || info.Name == "dae0peer" {
+			t.Fatalf("%q must never be offered as a lan_interface", info.Name)
+		}
+		// Only interfaces with a usable address can produce a sip() rule.
+		if len(info.Subnets) == 0 {
+			t.Fatalf("%q has no subnet but was offered", info.Name)
+		}
+	}
+}
+
+func TestIsBindableNameRejectsDaesOwnDevices(t *testing.T) {
+	for _, name := range []string{"lo", "dae0", "dae0peer", "daens"} {
+		if isBindableName(name) {
+			t.Fatalf("%q must be rejected", name)
+		}
+	}
+	for _, name := range []string{"waydroid0", "docker0", "br-abc", "virbr0", "podman0", "eth0"} {
+		if !isBindableName(name) {
+			t.Fatalf("%q should be bindable", name)
+		}
+	}
+}
