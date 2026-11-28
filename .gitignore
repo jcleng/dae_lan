@@ -30,3 +30,5 @@ venv
 CLAUDE.md
 AGENTS.md
 .sisyphus
+# built binaries
+/dist/
