@@ -105,7 +105,23 @@ curl -XPOST 'http://127.0.0.1:8090/api/bind' \
 
 ## 构建
 
-需要 **Go 1.27+**、`clang`、`llvm-strip`，以及 eBPF 子模块头文件：
+只需 **Go 1.27+**：
+
+```bash
+go build -o dae-lan ./dae_lan/cmd/dae-lan
+./dae-lan -v
+```
+
+`control/` 下的 bpf2go 产物（`bpf_bpfel.go`、`bpf_bpfel.o` 等 4 组）**已随仓库提交**，因此克隆后无需 `clang`、也无需初始化子模块即可直接构建。
+
+> 这些 `.o` 是编译后的 eBPF 字节码，被生成代码以 `//go:embed` 嵌入二进制。Windows/macOS 上构建 Linux 目标时请显式指定：
+> ```bash
+> GOOS=linux GOARCH=amd64 go build -o dae-lan ./dae_lan/cmd/dae-lan
+> ```
+
+### 修改 eBPF 源码后重新生成
+
+仅在改动 `control/kern/tproxy.c` 等 C 源码时才需要，要求 `clang`、`llvm-strip` 与子模块头文件：
 
 ```bash
 git submodule update --init --depth 1
@@ -115,11 +131,9 @@ export BPF_STRIP_FLAG=-no-strip
 export BPF_TARGET=bpfel,bpfeb
 export BPF_CFLAGS="-O2 -Wall -Wno-unused-variable -Wno-unused-function -Wno-address-of-packed-member -Wno-compare-distinct-pointer-types"
 go generate ./control/control.go
-
-go build -o dae-lan ./dae_lan/cmd/dae-lan
 ```
 
-> `control/bpf_bpfel.go` 等 bpf2go 产物是生成文件，不随仓库提交；未生成时 `go build` 会报 `undefined: bpfObjects`。
+## 运行要求
 
 ## 运行要求
 

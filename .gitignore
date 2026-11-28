@@ -8,6 +8,17 @@ directstats_bpfeb*.go
 directstats_bpfel*.go
 bpf*_*_bpfeb*.go
 bpf*_*_bpfel*.go
+# bpf2go output. dae_lan commits the datapath bindings so a clone builds
+# without needing clang; test-only bindings stay generated locally.
+!control/bpf_bpfeb.go
+!control/bpf_bpfel.go
+!control/directstats_bpfeb.go
+!control/directstats_bpfel.go
+# The generated Go files embed the compiled objects, so both must ship.
+!control/bpf_bpfeb.o
+!control/bpf_bpfel.o
+!control/directstats_bpfeb.o
+!control/directstats_bpfel.o
 dae
 outline.json
 go-mod/
